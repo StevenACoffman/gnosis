@@ -32,6 +32,14 @@ type outlineBook struct {
 	headings []outlineHeading
 }
 
+// outlineRun is a generated book and the options it is split with: any level up to
+// the book's deepest, and a MinBytes from off to about two section bodies.
+type outlineRun struct {
+	book     outlineBook
+	level    int
+	minBytes int
+}
+
 // sectionText is a section body of about 1,700 bytes.
 func sectionText() string {
 	return strings.Repeat(strings.Repeat("word ", 15)+"\n", 22) + "\n"
@@ -40,8 +48,10 @@ func sectionText() string {
 func TestAPartsTrailIsTheOutlineAboveIt(t *testing.T) {
 	sec := sectionText()
 	cases := map[string]struct {
-		src    string
-		trails []string // each part's trail, joined by "/"
+		src      string
+		level    int
+		minBytes int
+		trails   []string // each part's trail, joined by "/"
 	}{
 		"front matter is a sibling of the chapters": {
 			src: "# Preface\n\n" + sec +
@@ -85,12 +95,42 @@ func TestAPartsTrailIsTheOutlineAboveIt(t *testing.T) {
 				"# Three\n\n" + sec,
 			trails: []string{"", "Two", "Three"},
 		},
+		"a section title page joined to the chapter before it": {
+			src: "# Book\n\nfront\n\n" +
+				"## One\n\n" + sec +
+				"## Two\n\n" + sec +
+				"# Section II\n\nA line.\n\n" +
+				"## Three\n\n" + sec,
+			level: 2, minBytes: 1000,
+			trails: []string{"Book", "Book/Two", "Book/Section II/Three"},
+		},
+		"a part heading under a forced chapter level": {
+			src: "# Book\n\nfront\n\n" +
+				"## One\n\n" + sec +
+				"# Part II\n\nAn introduction.\n\n" +
+				"## Two\n\n" + sec +
+				"## Three\n\n" + sec,
+			level: 2,
+			trails: []string{
+				"Book", "Book/One", "Book/Part II", "Book/Part II/Two", "Book/Part II/Three",
+			},
+		},
+		"a forced level held only by the opening heading": {
+			src: "## Preface\n\n" + sec +
+				"# Part I\n\n" + sec +
+				"# Part II\n\n" + sec,
+			level:  2,
+			trails: []string{"Preface", "Part I", "Part II"},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			plan, err := split.Split(
 				[]byte(tc.src),
-				split.Options{Source: "book.md", Limit: outlineLimit},
+				split.Options{
+					Source: "book.md", Limit: outlineLimit,
+					Level: tc.level, MinBytes: tc.minBytes,
+				},
 			)
 			if err != nil {
 				t.Fatalf("Split: %v", err)
@@ -109,10 +149,14 @@ func TestAPartsTrailIsTheOutlineAboveIt(t *testing.T) {
 	}
 }
 
-// Generate builds a book of up to 12 headings at levels 1 to 3, in any order, each
-// with a body of up to about 1,500 bytes. It sometimes opens on a preamble no heading
-// opens, and its first heading is sometimes front matter, "Preface".
 func (outlineBook) Generate(r *rand.Rand, _ int) reflect.Value {
+	return reflect.ValueOf(newOutlineBook(r))
+}
+
+// newOutlineBook builds a book of up to 12 headings at levels 1 to 3, in any order,
+// each with a body of up to about 1,500 bytes. It sometimes opens on a preamble no
+// heading opens, and its first heading is sometimes front matter, "Preface".
+func newOutlineBook(r *rand.Rand) outlineBook {
 	var b strings.Builder
 	var hs []outlineHeading
 	if r.Intn(4) == 0 {
@@ -128,7 +172,7 @@ func (outlineBook) Generate(r *rand.Rand, _ int) reflect.Value {
 		b.WriteString(strings.Repeat("#", h.level) + " " + h.title + "\n\n")
 		b.WriteString(strings.Repeat(line, r.Intn(20)) + "\n")
 	}
-	return reflect.ValueOf(outlineBook{src: b.String(), headings: hs})
+	return outlineBook{src: b.String(), headings: hs}
 }
 
 // ancestors returns, for each heading, the titles of the headings enclosing it
@@ -163,13 +207,12 @@ func (bk outlineBook) ancestors() [][]string {
 //     no heading shallower than its first, which would open a section the empty
 //     trail hides.
 //
-// MinBytes is left off: joining small sections puts siblings in one part on purpose.
+// It holds at every level. MinBytes is left off: joining small sections puts siblings
+// in one part on purpose.
 func TestEveryPartSitsWhereTheOutlinePutsIt(t *testing.T) {
-	property := func(bk outlineBook) bool {
-		plan, err := split.Split(
-			[]byte(bk.src),
-			split.Options{Source: "book.md", Limit: outlineLimit},
-		)
+	property := func(run outlineRun) bool {
+		bk := run.book
+		plan, err := run.plan(0)
 		if err != nil {
 			t.Logf("Split: %v\n%s", err, bk.src)
 			return false
@@ -209,9 +252,91 @@ func (bk outlineBook) misplaced(p *split.Part, outline [][]string) string {
 				p.Name, h.title, first.title)
 		}
 	}
-	if section && (first.start != p.Start || !reflect.DeepEqual(p.Headings, outline[in[0]])) {
+	return bk.trailFault(p, outline)
+}
+
+// trailFault says how p's trail breaks the outline, or returns "" when it does not: a
+// part with a trail opens on a heading, and its trail is that heading's outline.
+func (bk outlineBook) trailFault(p *split.Part, outline [][]string) string {
+	first := slices.IndexFunc(bk.headings, func(h outlineHeading) bool {
+		return h.start >= p.Start && h.start < p.End
+	})
+	if len(p.Headings) == 0 || first < 0 {
+		return ""
+	}
+	h := bk.headings[first]
+	if h.start != p.Start || !reflect.DeepEqual(p.Headings, outline[first]) {
 		return fmt.Sprintf("%s has trail %q, want %q, opening on %s",
-			p.Name, p.Headings, outline[in[0]], first.title)
+			p.Name, p.Headings, outline[first], h.title)
 	}
 	return ""
+}
+
+func (outlineRun) Generate(r *rand.Rand, _ int) reflect.Value {
+	return reflect.ValueOf(
+		outlineRun{book: newOutlineBook(r), level: r.Intn(4), minBytes: r.Intn(3000)},
+	)
+}
+
+func (run outlineRun) plan(minBytes int) (*split.Plan, error) {
+	return split.Split([]byte(run.book.src), split.Options{
+		Source: "book.md", Limit: outlineLimit, Level: run.level, MinBytes: minBytes,
+	})
+}
+
+// TestEveryPartsTrailIsItsOutlineEvenWhenJoined checks, under every level and
+// MinBytes, the one rule joining leaves standing: a part with a trail opens on a
+// heading, and its trail is that heading's outline, so the part is named for it.
+// Split returning at all is the termination property.
+func TestEveryPartsTrailIsItsOutlineEvenWhenJoined(t *testing.T) {
+	property := func(run outlineRun) bool {
+		plan, err := run.plan(run.minBytes)
+		if err != nil {
+			t.Logf("Split: %v\n%s", err, run.book.src)
+			return false
+		}
+		outline := run.book.ancestors()
+		for i := range plan.Parts {
+			if fault := run.book.trailFault(&plan.Parts[i], outline); fault != "" {
+				t.Logf(
+					"level %d, MinBytes %d: %s\n%s",
+					run.level,
+					run.minBytes,
+					fault,
+					run.book.src,
+				)
+				return false
+			}
+		}
+		return true
+	}
+	if err := quick.Check(property, &quick.Config{MaxCount: 500}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMinBytesNeverAddsAPart checks that MinBytes only joins: a split with it has no
+// more parts than the same split without it.
+func TestMinBytesNeverAddsAPart(t *testing.T) {
+	property := func(run outlineRun) bool {
+		without, err := run.plan(0)
+		if err != nil {
+			t.Logf("Split: %v\n%s", err, run.book.src)
+			return false
+		}
+		with, err := run.plan(run.minBytes)
+		if err != nil {
+			t.Logf("Split with MinBytes %d: %v\n%s", run.minBytes, err, run.book.src)
+			return false
+		}
+		if len(with.Parts) > len(without.Parts) {
+			t.Logf("level %d: MinBytes %d gave %d parts, %d without it\n%s",
+				run.level, run.minBytes, len(with.Parts), len(without.Parts), run.book.src)
+			return false
+		}
+		return true
+	}
+	if err := quick.Check(property, &quick.Config{MaxCount: 500}); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -41,7 +41,7 @@ import (
 // Version names the splitting rules a part was cut under. It is recorded in every
 // part, so a change to the rules that would cut a source differently is visible as a
 // different value rather than as files that silently disagree with a re-run.
-const Version = 3
+const Version = 4
 
 // frontmatterReserve is the room left under the limit for a part's provenance
 // frontmatter. A heading trail long enough to exceed it produces an Oversize part,
@@ -169,6 +169,10 @@ type cutter struct {
 	src      []byte
 	sections []markdown.Section
 	opt      Options
+
+	// enclosing maps each heading's start offset to the titles of the headings that
+	// enclose it in the whole source, outermost first, as enclosingTitles computes.
+	enclosing map[int][]string
 }
 
 // provenance is the frontmatter every part carries.
@@ -219,7 +223,10 @@ func Split(src []byte, opt Options) (*Plan, error) {
 	}
 
 	doc := markdown.Parse(string(src))
-	c := cutter{src: src, sections: doc.Sections, opt: opt}
+	c := cutter{
+		src: src, sections: doc.Sections, opt: opt,
+		enclosing: enclosingTitles(doc.Sections),
+	}
 	spans := c.cut(span{start: 0, end: len(src)}, opt.Level)
 
 	if err := renderAll(src, doc.Sections, spans, opt, plan); err != nil {
@@ -306,7 +313,9 @@ func renderAll(
 // pieces joinSmall just joined.
 //
 // Requires: 0 <= s.start <= s.end <= len(c.src).
-// Ensures: the returned spans tile [s.start, s.end) in order.
+// Ensures: the returned spans tile [s.start, s.end) in order. cut terminates: each
+// piece it cuts again is strictly shorter than s, since atLevel cuts strictly inside
+// s, or is a span joinSmall built, which fits and is returned at once.
 func (c *cutter) cut(s span, level int) []span {
 	own, inner := c.headingsIn(s)
 	trail := s.trail
@@ -317,12 +326,12 @@ func (c *cutter) cut(s span, level int) []span {
 		return []span{{start: s.start, end: s.end, trail: trail}}
 	}
 
-	cutLevel := shallowest(inner, level)
+	cutLevel := shallowest(inner, level, s.start)
 	if cutLevel == 0 {
 		return []span{{start: s.start, end: s.end, trail: trail}}
 	}
 
-	pieces := atLevel(s, inner, cutLevel, trail)
+	pieces := c.atLevel(s, inner, cutLevel)
 	// Under a forced level the lead stays separate: joining it could fold a
 	// two-chapter book back into one file and defeat the option.
 	if level == 0 && hasLead(s, own, inner, cutLevel) {
@@ -330,24 +339,8 @@ func (c *cutter) cut(s span, level int) []span {
 	}
 	pieces = c.joinSmall(pieces)
 
-	return c.cutEach(s, pieces, trail)
-}
-
-// cutEach cuts each of s's pieces again, as far as its size requires.
-//
-// Every recursive cut is of a span strictly shorter than s, so cut terminates: a piece
-// as long as s is s itself, and is returned whole, under s's trail, rather than cut
-// again.
-//
-// Requires: pieces tile s in order.
-// Ensures: the returned spans tile s in order.
-func (c *cutter) cutEach(s span, pieces []span, trail []string) []span {
 	var out []span
 	for _, p := range pieces {
-		if p.end-p.start == s.end-s.start {
-			out = append(out, span{start: p.start, end: p.end, trail: trail})
-			continue
-		}
 		// The level option applies once, at the top: below it only size decides.
 		out = append(out, c.cut(p, 0)...)
 	}
@@ -379,29 +372,58 @@ func hasLead(s span, own *markdown.Section, inner []markdown.Section, cutLevel i
 
 // atLevel cuts s before every inner heading of the given level.
 //
-// A piece headed by a cut heading sits under s's own heading, so it inherits trail,
-// which includes it. The first piece starts at s.start and adds its own heading itself
-// when it is cut, so it inherits s.trail, which does not.
+// A piece headed by a cut heading takes that heading's enclosing titles from the
+// whole source rather than from s. At the natural level the two agree: the cut level
+// is the shallowest inside s, so only s's own heading and those above it enclose a
+// cut heading. Under a forced level they need not — "# Part II" between
+// "## Chapter 4" and "## Chapter 5" is no cut, so it lands in Chapter 4's piece, yet
+// it encloses Chapter 5, and a later "# Part III" in a piece closes it again. The
+// first piece starts at s.start and adds its own heading itself when it is cut, so it
+// inherits s.trail.
 //
 // Requires: some heading in inner has the given level and starts after s.start, so at
 // least one cut falls strictly inside s.
-// Ensures: the pieces tile s in order, the first starting at s.start.
-func atLevel(s span, inner []markdown.Section, level int, trail []string) []span {
+// Ensures: the pieces tile s in order, the first starting at s.start; a piece headed
+// by a cut heading has that heading's enclosing titles as its trail.
+func (c *cutter) atLevel(s span, inner []markdown.Section, level int) []span {
 	var pieces []span
-	prev := s.start
+	pieceStart, pieceTrail := s.start, s.trail
 	for i := range inner {
 		h := &inner[i]
 		if h.Level != level {
 			continue
 		}
-		if h.Start > prev {
-			pieces = append(pieces, span{start: prev, end: h.Start, trail: trail})
+		if h.Start > pieceStart {
+			pieces = append(pieces, span{start: pieceStart, end: h.Start, trail: pieceTrail})
 		}
-		prev = h.Start
+		pieceStart, pieceTrail = h.Start, c.enclosing[h.Start]
 	}
-	pieces = append(pieces, span{start: prev, end: s.end, trail: trail})
-	pieces[0].trail = s.trail
-	return pieces
+	return append(pieces, span{start: pieceStart, end: s.end, trail: pieceTrail})
+}
+
+// enclosingTitles maps each heading's start offset to the titles of the headings
+// enclosing it, outermost first: each is the nearest earlier heading at a shallower
+// level. A source opening on a heading other than front matter opens on its title,
+// which encloses every heading after it whatever its level, as owns has it.
+func enclosingTitles(sections []markdown.Section) map[int][]string {
+	out := make(map[int][]string, len(sections))
+	var open []markdown.Section // the headings enclosing the next one
+	floor := 0                  // how many of them no later heading can close
+	for i, h := range sections {
+		for len(open) > floor && open[len(open)-1].Level >= h.Level {
+			open = open[:len(open)-1]
+		}
+		var titles []string
+		for _, o := range open {
+			titles = append(titles, strings.TrimSpace(o.Title))
+		}
+		out[h.Start] = titles
+		open = append(open, h)
+		if i == 0 && h.Start == 0 && !frontMatter(h.Title) {
+			floor = 1
+		}
+	}
+	return out
 }
 
 // joinLead merges a lead piece into the piece after it when the two fit together.
@@ -497,12 +519,14 @@ func (c *cutter) tooBig(s span) bool {
 }
 
 // shallowest returns the cut level for a span's inner headings: want when some
-// heading has that level, otherwise the shallowest level present, or 0 when there
-// are no headings.
-func shallowest(inner []markdown.Section, want int) int {
+// heading after start has that level, otherwise the shallowest level present, or 0
+// when there are no headings. A heading at start is never a cut, so a wanted level
+// only it holds would leave the span whole, as an "## Preface" opening a book of
+// "# Part" headings would with Level 2.
+func shallowest(inner []markdown.Section, want, start int) int {
 	best := 0
 	for i := range inner {
-		if want != 0 && inner[i].Level == want {
+		if want != 0 && inner[i].Level == want && inner[i].Start > start {
 			return want
 		}
 		if best == 0 || inner[i].Level < best {

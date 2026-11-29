@@ -499,6 +499,13 @@ the book unless it names front matter, from the list the chapter-under-front-mat
 check uses. Front matter with no common parent may share one part with an empty trail;
 a heading shallower than the first in that stretch may not, because it opens a section
 the trail would hide, which is how one book's Part I was archived as front matter.
+The outline holds across cuts, too. Under `--level 2`, a book's "# Part" headings are
+not cut points, so each lands at the end of the chapter before it, and the chapters
+after it once took their trail from the stretch they were cut from, which never held
+it: *The DevOps Handbook*'s Chapter 5 was filed under the book alone, not under "Part
+II: Where to Begin". A part opened by a cut heading now takes that heading's enclosing
+headings from the whole source's outline. That changed the parts of every source split
+with `--level`, so it arrived as splitter version 4.
 
 **It is a separate command rather than a fourth disposition**, because a disposition is
 one archive path per fetch record (§4.3.1) and a split is many. Folding it into `fetch`
