@@ -300,6 +300,11 @@ func renderAll(
 // "# Preface" before "# Chapter 1", has no lead: its first piece is a section like
 // any other.
 //
+// A span joinSmall built that fits is a part as it stands. It holds siblings on
+// purpose, and cutting it again — as fitsWhole demands of one whose first heading is
+// not at its start and is deeper than a later one — would only cut it into the
+// pieces joinSmall just joined.
+//
 // Requires: 0 <= s.start <= s.end <= len(c.src).
 // Ensures: the returned spans tile [s.start, s.end) in order.
 func (c *cutter) cut(s span, level int) []span {
@@ -308,7 +313,7 @@ func (c *cutter) cut(s span, level int) []span {
 	if own != nil {
 		trail = appendTrail(trail, own.Title)
 	}
-	if !c.tooBig(s) && level == 0 && fitsWhole(own, inner) {
+	if !c.tooBig(s) && (s.joined || level == 0 && fitsWhole(own, inner)) {
 		return []span{{start: s.start, end: s.end, trail: trail}}
 	}
 
@@ -325,8 +330,24 @@ func (c *cutter) cut(s span, level int) []span {
 	}
 	pieces = c.joinSmall(pieces)
 
+	return c.cutEach(s, pieces, trail)
+}
+
+// cutEach cuts each of s's pieces again, as far as its size requires.
+//
+// Every recursive cut is of a span strictly shorter than s, so cut terminates: a piece
+// as long as s is s itself, and is returned whole, under s's trail, rather than cut
+// again.
+//
+// Requires: pieces tile s in order.
+// Ensures: the returned spans tile s in order.
+func (c *cutter) cutEach(s span, pieces []span, trail []string) []span {
 	var out []span
 	for _, p := range pieces {
+		if p.end-p.start == s.end-s.start {
+			out = append(out, span{start: p.start, end: p.end, trail: trail})
+			continue
+		}
 		// The level option applies once, at the top: below it only size decides.
 		out = append(out, c.cut(p, 0)...)
 	}

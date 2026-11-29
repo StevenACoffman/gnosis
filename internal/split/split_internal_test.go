@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"pgregory.net/rapid"
 )
 
 // limit is large enough to hold the frontmatter reserve plus a few small sections.
@@ -238,4 +240,87 @@ func TestSlug(t *testing.T) {
 			t.Errorf("slug(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+// drawBook draws a Markdown source: optional text before any heading, then sections at
+// any of three levels in any order, each with a body of any size.
+func drawBook(t *rapid.T) string {
+	// Front matter, which owns and fitsWhole treat specially, among ordinary titles.
+	titles := []string{
+		"Preface", "Contents", "About the Author", "Introduction", "Chapter", "Part", "Appendix",
+	}
+	var b strings.Builder
+	if rapid.Bool().Draw(t, "lead") {
+		b.WriteString("Title\nSubtitle\n\n")
+	}
+	n := rapid.IntRange(0, 40).Draw(t, "sections")
+	for i := range n {
+		level := rapid.IntRange(1, 3).Draw(t, "level")
+		title := rapid.SampledFrom(titles).Draw(t, "title")
+		b.WriteString(strings.Repeat("#", level) + " " + title + " " + strconv.Itoa(i) + "\n\n")
+		b.WriteString(para(rapid.IntRange(0, 4000).Draw(t, "body")))
+	}
+	return b.String()
+}
+
+// drawOptions draws the inputs Split accepts. Limit is drawn relative to the source, a
+// concentration rather than a contract bound: a limit far above the source plans
+// nothing, and one far below cuts at every heading, so neither reaches the joins.
+func drawOptions(t *rapid.T, src string) Options {
+	return Options{
+		Source:   "book.md",
+		Limit:    rapid.IntRange(1, 2*len(src)+frontmatterReserve).Draw(t, "limit"),
+		MinBytes: rapid.Int().Draw(t, "minBytes"),
+		Level:    rapid.IntRange(0, 6).Draw(t, "level"), // the CLI accepts 0 and 1-6
+	}
+}
+
+// spec: Split's Ensures — the parts tile the source. Reaching the assertion at all is
+// the termination property: a cut that made no progress overflowed the stack.
+func TestSplitTerminatesAndThePartsTileTheSource(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		src := drawBook(t)
+		plan, err := Split([]byte(src), drawOptions(t, src))
+		if err != nil {
+			t.Fatalf("Split: %v", err)
+		}
+		if len(plan.Parts) == 0 {
+			return
+		}
+		at := 0
+		for i := range plan.Parts {
+			p := &plan.Parts[i]
+			// An empty source forced to a level is one empty part, which tiles it.
+			if p.Start != at || p.End == p.Start && src != "" {
+				t.Fatalf("part %d covers [%d, %d), want it to start at %d and be non-empty",
+					i, p.Start, p.End, at)
+			}
+			at = p.End
+		}
+		if at != len(src) {
+			t.Fatalf("the parts end at %d of %d bytes", at, len(src))
+		}
+	})
+}
+
+// spec: MinBytes joins pieces and never cuts one, so turning it on never adds a part.
+func TestMinBytesNeverAddsAPart(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		src := drawBook(t)
+		opt := drawOptions(t, src)
+		opt.MinBytes = 0
+		without, err := Split([]byte(src), opt)
+		if err != nil {
+			t.Fatalf("Split without MinBytes: %v", err)
+		}
+		opt.MinBytes = rapid.IntRange(1, 2*len(src)+1).Draw(t, "minBytes")
+		with, err := Split([]byte(src), opt)
+		if err != nil {
+			t.Fatalf("Split with MinBytes %d: %v", opt.MinBytes, err)
+		}
+		if len(with.Parts) > len(without.Parts) {
+			t.Fatalf("MinBytes %d gave %d parts, %d without it",
+				opt.MinBytes, len(with.Parts), len(without.Parts))
+		}
+	})
 }

@@ -61,3 +61,34 @@ func checkJoinedParts(t *testing.T, plan *split.Plan, limit int, wantRecorded bo
 		}
 	}
 }
+
+// TestMinBytesJoinsFrontMatterThatOpensWithoutAHeading is go_recipes_book.md's
+// shape: a title page of plain text and level-2 headings, then level-1 front matter,
+// all small enough to join. The joined span has no heading at its start, so nothing
+// owns it, and a shallower heading inside it once made cut re-cut it into the same
+// pieces, which joinSmall joined back into the same span, until the stack overflowed.
+func TestMinBytesJoinsFrontMatterThatOpensWithoutAHeading(t *testing.T) {
+	const limit = 6000 // one chapter and the front matter, not two chapters
+	src := "Go Recipes\nA Problem-Solution Approach\n\n" +
+		"## A Problem-Solution Approach\n\nA line.\n\n" +
+		"## Shiju Varghese\n\nA line.\n\n" +
+		"# Contents at a Glance\n\nA line.\n\n" +
+		"# Contents\n\n" + strings.Repeat("Chapter n ... page\n", 40) + "\n" +
+		"# About the Author\n\nA line.\n\n" +
+		"# About the Technical Reviewer\n\nA line.\n\n" +
+		"# Chapter 1\n\n" + chapterText() +
+		"# Chapter 2\n\n" + chapterText()
+	plan, err := split.Split([]byte(src), split.Options{
+		Source: "book.md", Limit: limit, MinBytes: 1000,
+	})
+	if err != nil {
+		t.Fatalf("Split: %v", err)
+	}
+	if len(plan.Parts) != 3 {
+		t.Fatalf("parts = %d, want 3: the joined front matter and two chapters", len(plan.Parts))
+	}
+	if !strings.Contains(string(plan.Parts[1].Content), "# Chapter 1") {
+		t.Errorf("part 2 does not open on Chapter 1")
+	}
+	checkJoinedParts(t, plan, limit, true)
+}
